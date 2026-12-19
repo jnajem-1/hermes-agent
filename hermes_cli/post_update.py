@@ -220,7 +220,12 @@ def step_adopt_blessed_checkout(project_root: Path | None = None) -> dict:
     are extinct this step and the table can be deleted.
 
     * ``.git`` anywhere else → never adopted.
-    * An existing stamp (any content) → untouched.
+    * An existing stamp → untouched, except one of this step's own
+      version-less certificates (``source: adoption`` without
+      ``commit``/``baseVersion``): those only mean git could not answer
+      *yet*, so each boot retries the identification and upgrades the
+      certificate once git can. A retry that still cannot answer keeps
+      the certificate (never deletes it) and soft-skips.
     * nix/docker/sealed populations are excluded by construction: their
       update mechanisms replace the tree wholesale with a
       build-time-stamped one, and sealed payloads always ship stamps.
@@ -243,8 +248,27 @@ def step_adopt_blessed_checkout(project_root: Path | None = None) -> dict:
         return {"ok": True, "skipped": "not-a-checkout"}
     from pm.paths import install_stamp_path
     stamp_path = install_stamp_path(root)
+    certificate = None
     if stamp_path.exists():
-        return {"ok": True, "skipped": "already-stamped"}
+        try:
+            existing = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        unidentified = (
+            isinstance(existing, dict)
+            and existing.get("source") == "adoption"
+            and (not existing.get("commit") or not existing.get("baseVersion"))
+        )
+        if not unidentified:
+            return {"ok": True, "skipped": "already-stamped"}
+        # A birth certificate this step wrote when git could not answer.
+        # Without a commit the install reads as version 'unknown' forever,
+        # so treat it as "not yet identified" and retry the identification.
+        try:
+            certificate = stamp_path.read_bytes()
+        except OSError as exc:
+            logger.debug("blessed-checkout adoption skipped (unreadable): %s", exc)
+            return {"ok": True, "skipped": f"unwritable: {exc}"}
 
     resolved_root = None
     try:
@@ -274,6 +298,23 @@ def step_adopt_blessed_checkout(project_root: Path | None = None) -> dict:
         logger.debug("blessed-checkout adoption skipped (unwritable): %s", exc)
         return {"ok": True, "skipped": f"unwritable: {exc}"}
     if identified is None:
+        if certificate is not None:
+            # The retry still could not identify the tree. write_source_stamp
+            # removes the stamp on its no-identity path (ZIP-fallback
+            # semantics, unchanged) — put the certificate back so this
+            # install keeps its minimal provenance instead of none.
+            if not stamp_path.exists():
+                try:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=str(root), prefix=".install-stamp.", suffix=".tmp"
+                    )
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(certificate)
+                    os.replace(tmp_name, stamp_path)
+                except OSError as exc:
+                    logger.debug("blessed-checkout adoption skipped (unwritable): %s", exc)
+                    return {"ok": True, "skipped": f"unwritable: {exc}"}
+            return {"ok": True, "skipped": "still-unidentified"}
         # No derivable git identity: write the minimal birth certificate.
         stamp = {
             "schemaVersion": 2,

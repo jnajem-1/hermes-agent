@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -36,11 +37,14 @@ def test_adopts_blessed_stampless_checkout(blessed_checkout):
 
 
 def test_adoption_is_idempotent(blessed_checkout):
-    """Second run: the stamp already exists, nothing rewritten."""
+    """Second run on a tree git still cannot identify: nothing rewritten —
+    the certificate keeps its exact bytes (adoptedAt included) and the
+    step soft-skips instead of treating the certificate as final."""
     step_adopt_blessed_checkout()
     first = (blessed_checkout / "install-stamp.json").read_text()
     result = step_adopt_blessed_checkout()
-    assert result.get("skipped") == "already-stamped"
+    assert result["ok"] is True
+    assert result.get("skipped") == "still-unidentified"
     assert (blessed_checkout / "install-stamp.json").read_text() == first
 
 
@@ -141,3 +145,120 @@ def test_adoption_of_real_checkout_records_full_identity(tmp_path, monkeypatch):
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, env=git_env,
                           check=True, capture_output=True, text=True).stdout.strip()
     assert stamp["commit"] == head
+
+
+# --- version-less birth certificates: retried, not final -------------------
+
+def _birth_certificate() -> str:
+    """The minimal stamp step_adopt_blessed_checkout writes when git cannot
+    identify the tree: no commit, no baseVersion — version_info rejects it."""
+    return json.dumps({
+        "schemaVersion": 2,
+        "updateMechanism": "self",
+        "source": "adoption",
+        "adoptedAt": "2026-12-01T00:00:00+00:00",
+    }, indent=2) + "\n"
+
+
+def _full_stamp() -> dict:
+    """The full identity write_source_stamp publishes once git can answer."""
+    return {
+        "schemaVersion": 2,
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "commitDate": "2026-12-01T00:00:00+00:00",
+        "branch": "main",
+        "builtAt": "2026-12-18T00:00:00+00:00",
+        "dirty": False,
+        "source": "git",
+        "distribution": None,
+        "updateMechanism": "self",
+        "baseVersion": "0.21.4",
+        "displayVersion": "0.21.4",
+        "distance": 0,
+        "payload": "bootstrap",
+        "tag": None,
+        "adoptedAt": "2026-12-18T00:00:00+00:00",
+    }
+
+
+def test_versionless_certificate_is_upgraded(blessed_checkout, monkeypatch):
+    """A version-less adoption certificate is 'not yet identified', not done:
+    once git can answer, the retry replaces it with the full stamp."""
+    (blessed_checkout / "install-stamp.json").write_text(_birth_certificate())
+    full = _full_stamp()
+
+    def fake_write_source_stamp(root, *, adopted=False):
+        # Mimic the real writer: atomically publish, then return the stamp.
+        path = Path(root) / "install-stamp.json"
+        path.write_text(json.dumps(full, indent=2) + "\n", encoding="utf-8")
+        return dict(full)
+
+    monkeypatch.setattr("hermes_cli.source_stamp.write_source_stamp",
+                        fake_write_source_stamp)
+
+    result = step_adopt_blessed_checkout()
+
+    assert result["ok"] is True
+    assert result.get("adopted") == str(blessed_checkout)
+    stamp = json.loads((blessed_checkout / "install-stamp.json").read_text())
+    assert stamp["commit"] == full["commit"]
+    assert stamp["baseVersion"] == "0.21.4"
+
+
+def test_versionless_certificate_survives_a_failed_retry(blessed_checkout, monkeypatch):
+    """The retry still cannot identify the tree: the certificate stays exactly
+    as it was, no raise, and the step soft-skips."""
+    original = _birth_certificate()
+    (blessed_checkout / "install-stamp.json").write_text(original)
+    calls = []
+
+    def fake_write_source_stamp(root, *, adopted=False):
+        calls.append((root, adopted))
+        return None
+
+    monkeypatch.setattr("hermes_cli.source_stamp.write_source_stamp",
+                        fake_write_source_stamp)
+
+    result = step_adopt_blessed_checkout()
+
+    assert result["ok"] is True
+    assert result.get("skipped") == "still-unidentified"
+    assert calls == [(blessed_checkout, True)]
+    assert (blessed_checkout / "install-stamp.json").read_text() == original
+
+
+def test_full_stamp_is_never_retried(blessed_checkout, monkeypatch):
+    """A stamp with commit and baseVersion is done — already-stamped, and
+    write_source_stamp is never called again."""
+    full = _full_stamp()
+    original = json.dumps(full, indent=2) + "\n"
+    (blessed_checkout / "install-stamp.json").write_text(original)
+
+    def fake_write_source_stamp(*args, **kwargs):
+        raise AssertionError("write_source_stamp must not run for a full stamp")
+
+    monkeypatch.setattr("hermes_cli.source_stamp.write_source_stamp",
+                        fake_write_source_stamp)
+
+    result = step_adopt_blessed_checkout()
+
+    assert result.get("skipped") == "already-stamped"
+    assert (blessed_checkout / "install-stamp.json").read_text() == original
+
+
+def test_identified_adoption_stamp_is_never_retried(blessed_checkout, monkeypatch):
+    """An adoption-source stamp that DID get a commit/baseVersion is also
+    done: only the version-less certificates are retried."""
+    original = json.dumps({**_full_stamp(), "source": "adoption"}, indent=2) + "\n"
+    (blessed_checkout / "install-stamp.json").write_text(original)
+
+    def fake_write_source_stamp(*args, **kwargs):
+        raise AssertionError("write_source_stamp must not run for an identified stamp")
+
+    monkeypatch.setattr("hermes_cli.source_stamp.write_source_stamp",
+                        fake_write_source_stamp)
+
+    result = step_adopt_blessed_checkout()
+
+    assert result.get("skipped") == "already-stamped"
+    assert (blessed_checkout / "install-stamp.json").read_text() == original
