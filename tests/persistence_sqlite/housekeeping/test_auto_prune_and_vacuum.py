@@ -1,5 +1,6 @@
 """Automatic prune and VACUUM on a SQLite backend store: ``session_retention.run_auto_prune_and_vacuum`` over the store's maintenance repository and its writable admin handle (the time throttles, the freelist-ratio gate, a failed VACUUM retried, transcript files of pruned sessions removed), the admin's real freelist ratio, a bounded WAL, and VACUUM leaving the WAL truncated."""
 
+import os
 import time
 from pathlib import Path
 
@@ -292,3 +293,34 @@ class TestAutoMaintenance:
         assert not (sessions_dir / "request_dump_old1_001.json").exists()
         # Active session's transcript is untouched
         assert (sessions_dir / "new.jsonl").exists()
+
+
+class TestEmergencySnapshotRetention:
+    """Pre-update emergency snapshots at the store root are age-pruned by the startup pass."""
+
+    @staticmethod
+    def _snap(home, stamp, age_days):
+        path = home / f"state.db.pre-update-emergency-{stamp}-1.bak"
+        path.write_bytes(b"x")
+        t = time.time() - age_days * 86400
+        os.utime(path, (t, t))
+        return path
+
+    def test_expired_snapshots_removed_even_when_prune_is_throttled(self, db, store, admin):
+        home = store.holder().db_path.parent
+        expired = self._snap(home, "2020-01-01T00-00-00-000000Z", 30)
+        old = self._snap(home, "2020-01-02T00-00-00-000000Z", 10)
+        fresh = self._snap(home, "2026-12-23T00-00-00-000000Z", 1)
+        db.set_meta("last_auto_prune", str(time.time()))
+        result = _maintain(store, admin, retention_days=90, min_interval_hours=24)
+        assert result["skipped"] is True
+        assert not expired.exists()
+        assert not old.exists()
+        assert fresh.exists()
+
+    def test_newest_snapshot_kept_however_old(self, db, store, admin):
+        home = store.holder().db_path.parent
+        only = self._snap(home, "2020-01-01T00-00-00-000000Z", 365)
+        result = _maintain(store, admin, retention_days=90)
+        assert result.get("error") is None
+        assert only.exists()

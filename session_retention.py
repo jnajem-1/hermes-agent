@@ -24,6 +24,33 @@ logger = logging.getLogger("hermes_state")
 #: The automatic VACUUM runs only when more than this fraction of the store's pages is free.
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
 
+#: Pre-update emergency snapshots (``state.db.pre-update-emergency-*.bak``): the Desktop
+#: pre-flight keeps only the newest two beside the store, so on a rarely-updated install
+#: they otherwise sit at the root forever. Startup maintenance drops older ones past this
+#: window. The newest snapshot is always kept, whatever its age.
+EMERGENCY_SNAPSHOT_MAX_AGE_DAYS = 7
+
+
+def prune_expired_emergency_snapshots(store_home) -> int:
+    """Delete pre-update emergency snapshots older than ``EMERGENCY_SNAPSHOT_MAX_AGE_DAYS``, always keeping the newest one; returns the number removed. Unlink errors are logged, never raised."""
+    home = Path(store_home)
+    try:
+        snapshots = sorted(home.glob("state.db.pre-update-emergency-*.bak"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError as exc:
+        logger.warning("pre-update snapshot sweep failed: %s", exc)
+        return 0
+    horizon = time.time() - EMERGENCY_SNAPSHOT_MAX_AGE_DAYS * 86400
+    removed = 0
+    for snapshot in snapshots[1:]:
+        try:
+            if snapshot.stat().st_mtime < horizon:
+                snapshot.unlink()
+                removed += 1
+        except OSError as exc:
+            logger.warning("Could not prune pre-update snapshot %s: %s", snapshot, exc)
+    return removed
+
 
 def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None):
     """Fire ``on_session_delete`` after a committed delete or deliberate archive.
@@ -198,6 +225,11 @@ def run_auto_prune_and_vacuum(
     *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
     """
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
+    # Independent of the session prune and its throttle: runs on every pass, even one that
+    # skips pruning, so old Desktop pre-flight snapshots do not depend on a new update landing.
+    removed_snapshots = prune_expired_emergency_snapshots(store_home)
+    if removed_snapshots:
+        logger.info("state.db auto-maintenance: removed %d expired pre-update snapshot(s)", removed_snapshots)
     if retention_days is None or retention_days < 0:
         # A negative retention would build a future cutoff and match every ended
         # session; auto_prune=false is the disable switch, not a negative bound.
