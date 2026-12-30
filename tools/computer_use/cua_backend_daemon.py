@@ -43,7 +43,10 @@ def _resolve_cua_driver_app_path(driver_cmd: str) -> Optional[str]:
     """Return the CuaDriver.app bundle that CARRIES *driver_cmd*, if any. Derived from the resolved binary path
     only — no /Applications fallback, which could be a DIFFERENT install than the one the manifest resolved,
     running code the resolution chain never validated."""
-    head, marker, _ = os.path.realpath(driver_cmd).partition(".app/Contents/MacOS/")
+    resolved = os.path.realpath(driver_cmd)
+    sep = "\\" if "\\" in resolved and "/" not in resolved else "/"
+    marker_token = ".app" + sep + "Contents" + sep + "MacOS" + sep
+    head, marker, _ = resolved.partition(marker_token)
     executable = os.path.join(head + ".app", "Contents", "MacOS", "cua-driver")
     return head + ".app" if marker and os.path.isfile(executable) and os.access(executable, os.X_OK) else None
 

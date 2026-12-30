@@ -105,7 +105,7 @@ class _InputMixin:
         return None
 
     def _run_input_action(self, action: str, args: dict[str, Any], delivery_mode: Optional[str],
-                          bring_to_front: bool) -> ActionResult:
+                          bring_to_front: bool, verify_args: Optional[dict[str, Any]] = None) -> ActionResult:
         """Apply one delivery rung, optionally focusing via its own tool. ``bring_to_front`` is never an
         input-action property: when requested, the separately approved standalone focus action runs first,
         then the original foreground input runs unchanged. The dispatcher installs the lease fence as
@@ -129,7 +129,8 @@ class _InputMixin:
             if not focused.ok:
                 return focused
         # Verified last, after any focus change (raising a window can relayout it), immediately before input.
-        if delivery_mode == "foreground" and (refusal := self._verify_addressed(action, args, fence)) is not None:
+        if delivery_mode == "foreground" and (refusal := self._verify_addressed(
+                action, args if verify_args is None else verify_args, fence)) is not None:
             self._clear_active_target()  # the capture no longer describes the window: no index or point survives
             return refusal
         fence()
@@ -199,23 +200,42 @@ class _InputMixin:
         refusal, args = self._target_args("click")
         if refusal is not None:
             return refusal
-        # Tool is chosen by click_count only; `button` goes through click's enum (the driver rejects unknown
-        # buttons). `right_click` / `middle_click` MCP tools are deprecated aliases and never invoked here.
-        # Choose tool by click_count only — single-vs-double — and pass the button through to `click`'s
-        # `button` enum (Surface 5 of NousResearch/hermes-agent#47072). cua-driver-rs gained an explicit
-        # `button: "left"|"right"|"middle"` arg on `click` in trycua/cua#1961 which rejects unknown buttons;
-        # before that, `middle` was silently mapped to a left-click via name-routing through `right_click`.
         button_norm = (button or "left").lower()
         if button_norm not in {"left", "right", "middle"}:
             return _refuse("click", f"unknown button {button!r} — expected left, right, middle.")
-        tool, args["button"] = ("double_click" if click_count == 2 else "click"), button_norm
+        # Send only properties the chosen tool's live schema names (additionalProperties=false elsewhere).
+        # `double_click` has no button/count/modifier on cua-driver 0.28 (trycua/cua#1961), so a double click
+        # goes through click(count=2) when double_click cannot carry the requested button or modifiers.
+        double = click_count == 2
+        has_double = self._session_has_tool("double_click")
+        double_fits = (has_double
+                       and (button_norm == "left" or self._session.supports_input_property("double_click", "button"))
+                       and (not modifiers or self._session.supports_input_property("double_click", "modifier")))
+        tool = "double_click" if double and double_fits else "click"
+        if self._session.supports_input_property(tool, "button"):
+            args["button"] = button_norm
+        elif button_norm != "left":
+            return _refuse("click", f"The connected cua-driver {tool} tool has no button property; {button_norm} click is unavailable.")
         refusal = self._pointer_args(tool, args, (
             ("element_index click", {"element_index": element} if element is not None else None),
             ("coordinate click", {"x": x, "y": y} if x is not None and y is not None else None),
         ), "click requires element= or x/y.")
+        if refusal is not None:
+            return refusal
+        if double and tool == "click":
+            if not self._session.supports_input_property("click", "count"):
+                return _refuse("click", "Double click unavailable: the connected cua-driver exposes neither double_click nor click.count.",
+                               code="double_click_unsupported")
+            args["count"] = 2
         if modifiers:
+            if not self._session.supports_input_property(tool, "modifier"):
+                return _refuse("click", f"The connected cua-driver {tool} tool has no modifier property; modified click is unavailable.")
             args["modifier"] = modifiers
-        return refusal if refusal is not None else self._run_input_action(tool, args, delivery_mode, bring_to_front)
+        return self._run_input_action(tool, args, delivery_mode, bring_to_front)
+
+    def _session_has_tool(self, name: str) -> bool:
+        has = getattr(self._session, "_has_tool", None)
+        return True if has is None else bool(has(name))
 
     def _gesture_supported(self, name: str, *fields: str) -> bool:
         return self._session._has_tool(name) and all(
@@ -274,15 +294,35 @@ class _InputMixin:
              button: str = "left", modifiers: Optional[list[str]] = None,
              delivery_mode: Optional[str] = None, bring_to_front: bool = False) -> ActionResult:
         refusal, args = self._target_args("drag")
-        if refusal is None:
-            refusal = self._pointer_args("drag", args, (
-                ("element-based drag", {"from_element": from_element, "to_element": to_element}
-                 if from_element is not None and to_element is not None else None),
-                ("coordinate drag", {"from_x": int(from_xy[0]), "from_y": int(from_xy[1]),
-                                     "to_x": int(to_xy[0]), "to_y": int(to_xy[1])}
-                 if from_xy is not None and to_xy is not None else None),
-            ), "drag requires from_element/to_element or from_coordinate/to_coordinate.")
-        return refusal if refusal is not None else self._run_input_action("drag", args, delivery_mode, bring_to_front)
+        if refusal is not None:
+            return refusal
+        button_norm = (button or "left").lower()
+        if button_norm not in {"left", "right", "middle"}:
+            return _refuse("drag", f"unknown button {button!r} — expected left, right, middle.")
+        if button_norm != "left":
+            if not self._session.supports_input_property("drag", "button"):
+                return _refuse("drag", f"The connected cua-driver drag tool has no button property; {button_norm} drag is unavailable.")
+            args["button"] = button_norm
+        refusal = self._pointer_args("drag", args, (
+            ("element-based drag", {"from_element": from_element, "to_element": to_element}
+             if from_element is not None and to_element is not None else None),
+            ("coordinate drag", {"from_x": int(from_xy[0]), "from_y": int(from_xy[1]),
+                                 "to_x": int(to_xy[0]), "to_y": int(to_xy[1])}
+             if from_xy is not None and to_xy is not None else None),
+        ), "drag requires from_element/to_element or from_coordinate/to_coordinate.")
+        if refusal is not None:
+            return refusal
+        if modifiers:
+            if not self._session.supports_input_property("drag", "modifier"):
+                return _refuse("drag", "The connected cua-driver drag tool has no modifier property; modified drag is unavailable.")
+            args["modifier"] = modifiers
+        # A superseded element is refused before target routing: clearing the target here would replace the
+        # stale-element reason with "no active window" on a retry.
+        blocked = self._invalidated_indices | self._write_only_indices
+        if any(i in blocked for i in (from_element, to_element) if i is not None):
+            return ActionResult(ok=False, action="drag", code="stale_element",
+                                message="Control changed since capture. No input was sent. Capture again.")
+        return self._run_input_action("drag", args, delivery_mode, bring_to_front)
 
     def scroll(self, *, direction: str, amount: int = 3, element: Optional[int] = None,
                x: Optional[int] = None, y: Optional[int] = None, modifiers: Optional[list[str]] = None,

@@ -49,6 +49,17 @@ _INTERPRETER_PREFIXES = tuple({
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
+# A default install checks the repo out INSIDE the home, so the payload detector that
+# every subprocess env build runs (pm.environments._payload_manifest) probes the
+# manifest.json beside the checkout, at the home root. That path is the checkout's
+# install wrapper, not Hermes state: the probe reads one file and treats a miss as
+# "not a payload".
+_CHECKOUT = Path(__file__).resolve().parent.parent
+_CHECKOUT_PAYLOAD_MANIFESTS = frozenset({
+    _normcase(os.path.abspath(os.path.join(os.fspath(_CHECKOUT), os.pardir, "manifest.json"))),
+    _normcase(os.path.abspath(os.path.join(os.fspath(_CHECKOUT), "manifest.json"))),
+})
+
 
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
@@ -93,6 +104,8 @@ class HomeIOGuard:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
             absolute = _normcase(os.path.abspath(candidate))
+            if absolute in _CHECKOUT_PAYLOAD_MANIFESTS:
+                return
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.
