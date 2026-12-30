@@ -8,9 +8,8 @@ from tests.fixtures.storage_read import transcript_rows
 
 def _agent(tmp_path, monkeypatch, ratio):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    (tmp_path / "config.yaml").write_text(
-        f"agent:\n  budget_warning_ratio: {ratio}\n", encoding="utf-8"
-    )
+    config = "agent: {}\n" if ratio is None else f"agent:\n  budget_warning_ratio: {ratio}\n"
+    (tmp_path / "config.yaml").write_text(config, encoding="utf-8")
     from run_agent import AIAgent
     from persistence_assembly import open_persistence, profile_scope
     from tools.schemas import _clear_tool_defs_cache
@@ -58,5 +57,13 @@ def test_checkpoint_rearms_per_turn_without_changing_budget_or_durable_rows(
             assert messages == snapshot
             assert agent.iteration_budget.consume()
             assert not agent.iteration_budget.consume()
+    finally:
+        agent._session_db.close()
+
+
+def test_shipped_default_ratio_applies_when_config_omits_the_key(tmp_path, monkeypatch):
+    agent = _agent(tmp_path, monkeypatch, None)
+    try:
+        assert agent.budget_warning_ratio == 0.8
     finally:
         agent._session_db.close()
